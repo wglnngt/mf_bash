@@ -32,9 +32,8 @@ case "$platform" in
 esac
 [[ -t 0 && -t 1 && -t 2 && ${TERM:-dumb} != dumb ]] ||
   { echo '请在交互式终端运行，纯文本查询可用 ./mf.sh --list' >&2; exit 1; }
-for tool in node ffplay; do
-  command -v "$tool" >/dev/null || { echo "缺少 $tool" >&2; exit 1; }
-done
+command -v node >/dev/null || { echo '缺少 node' >&2; exit 1; }
+command -v mpv >/dev/null || command -v ffplay >/dev/null || { echo '缺少 mpv 或 ffplay' >&2; exit 1; }
 [[ -d node_modules/quickjs-emscripten ]] || { echo '请先执行 npm ci --ignore-scripts' >&2; exit 1; }
 MF_BASH_PLUGIN_SNAPSHOT=$(node mf.js snapshot) || exit 1
 export MF_BASH_PLUGIN_SNAPSHOT

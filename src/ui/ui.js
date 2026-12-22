@@ -2,12 +2,33 @@
 
 const {spawn} = require('node:child_process');
 const {join} = require('node:path');
+const {statSync} = require('node:fs');
 const readline = require('node:readline');
 const {Queue} = require('./ui-queue');
 const {screen, clean, pageSize} = require('./ui-screen');
 const {parseLrc, lineAt} = require('./lyric');
 const playerEntry = join(__dirname, '..', '..', 'mf.js');
 const updateEntry = join(__dirname, '..', 'plugins', 'update-plugins.js');
+
+// Termux 上 ffplay 缺少可用音频后端，mpv 可正常出声；两者都支持 stdin 管道播放。
+function findPlayer() {
+  for (const name of ['mpv','ffplay'])
+    for (const dir of (process.env.PATH||'').split(':')) {
+      try { if (statSync(join(dir,name)).isFile()) return name; } catch {}
+    }
+  return 'ffplay';
+}
+
+function playerCommand() {
+  const bin = findPlayer();
+  const args = bin === 'mpv'
+    // --term-status-msg 复刻 ffplay -stats 的“秒数 M-A:”进度行，供进度条和歌词解析。
+    ? ['--no-video','--terminal=yes','--input-terminal=no',
+       '--term-status-msg=${=time-pos} M-A:','-']
+    : ['-hide_banner','-loglevel','info','-stats','-nodisp',
+       '-autoexit','-vn','-protocol_whitelist','pipe','-i','pipe:0'];
+  return {bin, args};
+}
 
 const [source, initial] = process.argv.slice(2);
 const queue = new Queue();
@@ -132,8 +153,8 @@ function play() {
   const opts = {detached:true, stdio:['pipe','pipe','pipe']};
   const producer = spawn(process.execPath, [playerEntry,'play'],
     {...opts, stdio:[...opts.stdio,'ipc']});
-  const player = spawn('ffplay', ['-hide_banner','-loglevel','info','-stats','-nodisp',
-    '-autoexit','-vn','-protocol_whitelist','pipe','-i','pipe:0'], opts);
+  const {bin:playerBin, args:playerArgs} = playerCommand();
+  const player = spawn(playerBin, playerArgs, opts);
   const track = queue.current;
   const active = {player, producer, decoded:false, paused:false, error:'',
     lyricChild:null, lyricLines:[], lyricIndex:-1, lyricStatus:'正在加载歌词…'};
@@ -161,7 +182,9 @@ function play() {
     pending = lines.pop().slice(-256);
     if (active.paused) return;
     for (const line of lines) {
-      const match = /^\s*(-?\d+\.\d+)\s+M-A:/.exec(line);
+      // mpv 的状态行带 ANSI 控制序列，去掉后再匹配进度秒数。
+      const plain = line.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
+      const match = /(-?\d+\.\d+)\s+M-A:/.exec(plain);
       if (!match) continue;
       const seconds = Math.max(0, Number(match[1]));
       const index = lineAt(active.lyricLines, seconds);

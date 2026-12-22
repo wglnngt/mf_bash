@@ -29,9 +29,10 @@ while (( $# )); do
     *) break ;;
   esac
 done
-for tool in node jq ffplay; do
+for tool in node jq; do
   command -v "$tool" >/dev/null || { echo "缺少 $tool" >&2; exit 1; }
 done
+command -v mpv >/dev/null || command -v ffplay >/dev/null || { echo '缺少 mpv 或 ffplay' >&2; exit 1; }
 [[ -d node_modules/quickjs-emscripten ]] || { echo '请在项目目录执行 npm ci --ignore-scripts' >&2; exit 1; }
 MF_BASH_PLUGIN_SNAPSHOT=$(node mf.js snapshot) || exit 1
 export MF_BASH_PLUGIN_SNAPSHOT
@@ -65,7 +66,11 @@ play_song() {
   item=$(jq -ce --argjson n "$1" '.items[$n-1]' <<<"$results") || return 1
   printf '正在获取第 %s 首，Ctrl+C 停止播放。\n' "$1" >&2
   trap ':' INT
-  node mf.js play <<<"$item" | ffplay -hide_banner -loglevel error -nostats -nodisp -autoexit -vn -protocol_whitelist pipe -i pipe:0
+  if command -v mpv >/dev/null; then
+    node mf.js play <<<"$item" | mpv --no-video --terminal=no --really-quiet -
+  else
+    node mf.js play <<<"$item" | ffplay -hide_banner -loglevel error -nostats -nodisp -autoexit -vn -protocol_whitelist pipe -i pipe:0
+  fi
   status=$?
   trap - INT
   if (( status != 0 )); then echo '播放已停止或音源不可用。' >&2; fi
