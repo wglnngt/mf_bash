@@ -1,0 +1,7 @@
+.DS_Store
+/node_modules/
+/plugins/
+/coverage/
+*.log
+.env
+.env.*

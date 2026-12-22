@@ -1,0 +1,1 @@
+{"name":"mf-bash","private":true,"type":"commonjs","scripts":{"test":"node --test"},"dependencies":{"crypto-js":"4.2.0","he":"1.2.0","ipaddr.js":"2.5.0","quickjs-emscripten":"0.32.0"}}
