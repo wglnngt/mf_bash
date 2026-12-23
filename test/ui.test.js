@@ -188,6 +188,7 @@ test('更新状态在刷新和搜索时保留，最小窗口仍显示播放时�
     assert.match(rendered,/00:07/);
     assert.match(rendered,/歌词示例/);
     assert.match(rendered,/u ?更新/);
+    assert.match(rendered,/(?:<>±5秒|< > 快退\/快进 5秒)/);
     assert.match(rendered,/s ?停止/);
     assert.match(rendered,/q ?退出/);
     assert.equal(rendered.trimEnd().split('\n').length,height-1);

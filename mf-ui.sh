@@ -12,6 +12,7 @@ while (( $# )); do
 平台  all / kugou / kuwo / qq / migu / netease / bilibili / qishui
 ↑↓ 选歌  ←→ 翻页  回车 播放  / 搜索  Esc 取消输入
 空格 暂停或继续  [ ] 切歌  m 切换模式  s 停止  q 退出
+< 快退 5 秒  > 快进 5 秒
 u 在后台更新插件，重启播放器后使用新版。
 播放队列包含选歌时已加载的全部结果。翻页和搜索不会更换队列。
 HELP
@@ -49,6 +50,7 @@ restore_terminal() {
     wait "$child" 2>/dev/null
   fi
   [[ ! -p "$channel/frames" ]] || unlink "$channel/frames"
+  [[ ! -f "$channel/audio" ]] || unlink "$channel/audio"
   rmdir "$channel"
   stty "$saved" 2>/dev/null
   printf '\033[0m\033[?25h\033[?1049l'
@@ -60,7 +62,7 @@ styles=('0' '1;36' '90' '1;30;46' '1;32' '33' '1;37')
 # Bash 3.2 无法 wait 进程替换，直接启动子进程以保留真实退出码。
 mkfifo "$channel/frames" || exit 1
 exec 4<&0
-node src/ui/ui.js "$platform" "$*" <&4 >"$channel/frames" &
+node src/ui/ui.js "$platform" "$*" "$channel/audio" <&4 >"$channel/frames" &
 child=$!
 exec 3<"$channel/frames"
 unlink "$channel/frames" || exit 1

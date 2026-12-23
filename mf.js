@@ -1,5 +1,5 @@
 'use strict';
-const {request}=require('./src/plugins/net');
+const {playMedia}=require('./src/plugins/audio');
 const fs=require('node:fs');
 const {join}=require('node:path');
 const {pluginIds:ids,installedSnapshot,pluginDirectory,callPlugin}=require('./src/plugins/plugin-store');
@@ -40,17 +40,12 @@ async function main(){
     }
     const media=await call(id,'getMediaSource',[song,id==='bilibili'?'96k':'128k']);
     if(!media.url)throw Error('平台未提供播放地址');
-    const {stream, hostname}=await request(id,{url:media.url,headers:media.headers},'audio')
-      .catch(e=>{throw Error('媒体请求 · '+require('./src/plugins/errors').describe(e))});
-    if(/text|json|html/i.test(stream.headers['content-type']||'')){
-      stream.destroy();throw Error('音源返回了非音频内容');
-    }
-    if (process.connected) {
+    await playMedia(id,{url:media.url,headers:media.headers},process.stdout,hostname=>{
+      if (!process.connected) return;
       // 酷狗的酷我回退按关键词匹配，原曲歌词可能不适合回退音源。
       const matchedKuwo = id === 'kugou' && [new URL(media.url).hostname, hostname].includes('kw-bj.kuwo.cn');
       process.send({lyricsMatch:!matchedKuwo}, () => {});
-    }
-    await require('node:stream/promises').pipeline(stream,process.stdout);
+    });
     return;
   }
   throw Error('未知操作');

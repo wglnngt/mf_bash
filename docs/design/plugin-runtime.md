@@ -24,5 +24,6 @@ Node.js 按 MusicFree 的 search 和 getMediaSource 接口加载本地插件。�
 ## 运行限额
 - `src/plugins/worker.js` 每次调用给 QuickJS 64 MiB 内存、1 MiB 栈、30 秒执行期限和 13 轮请求或计时器处理。`src/plugins/plugin-store.js` 限制子进程 V8 老生代 112 MiB、总时长 35 秒、单条输出流 1 MiB。超限时停止该次调用。
 - `src/plugins/net.js` 限制单个接口响应 4 MiB、请求 9 秒、连接空闲 12 秒。咪咕和网易云取链跳转到已核实的音频节点时只取地址，播放时重新校验。音频流使用空闲超时，超限中断。
+- `src/plugins/audio.js` 的 `prefetchBytes` 默认为 8 MiB，是单首的内存预读高水位，不含已有流与播放器的缓冲；缓冲满时等播放器消耗。`maxResumes` 默认为每首 2 次，根据原故障音源的长度和断流间隔留出余量，避免无限等待。只续传能够核实范围和强 `ETag` 的未完成响应，不放宽地址策略，不写缓存文件。两项为源码常量，修改后重启播放器生效。
 - `src/plugins/update-plugins.js` 的 `downloadTimeout` 为 20 秒、`manifestLimit` 为 128 KiB、`pluginLimit` 为 2 MiB。上限按初始清单和脚本大小留有余量，修改后在下次更新时生效。下载或校验失败会中止切换。如果切换阶段遭强制终止并留下 `plugins/.update-lock/`，确认其他更新和回退操作均已停止后，可以移走锁目录再重试。
 - `mf.sh` 的 `size` 控制每屏条数。`mf.js` 向 B 站请求 96k，其他平台请求 128k，实际音质和可播放时长由平台决定。
