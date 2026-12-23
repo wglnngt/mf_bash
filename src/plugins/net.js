@@ -56,7 +56,15 @@ function target(id, raw, purpose='api', method='GET') {
     throw Error('地址拦截：'+host);
   return u;
 }
-async function request(id, c, purpose='api', hops=0) {
+function request(id, c, purpose='api') {
+  return requestURL(id,c,purpose,0);
+}
+function requestAudio(id,c,options) {
+  return requestURL(id,c,'audio',0,options);
+}
+async function requestURL(id, c, purpose, hops, options = {}) {
+  const {signal,resume}=options;
+  signal?.throwIfAborted();
   const raw=new URL(c.url);
   const audio=purpose==='audio' || purpose==='mediaRedirect';
   const method=String(c.method||'GET').toUpperCase();
@@ -72,18 +80,31 @@ async function request(id, c, purpose='api', hops=0) {
     if (k==='range' && /^bytes=\d+-\d*$/.test(v)) headers.range=String(v);
     if (platformHost(id,url.hostname) && ['user-agent','referer','origin','content-type','accept','range'].includes(k)) headers[k]=String(v);
   }
+  if (resume) {
+    // 续传条件由宿主生成，只在已确认的完整媒体 URL 上发送。
+    delete headers.range;
+    if (url.href===resume.url) {
+      headers.range='bytes='+resume.offset+'-';
+      headers['if-range']=resume.etag;
+    }
+  }
   let body;
   if (method==='POST') {
     if (!headers['content-type']) headers['content-type']='application/json';
     body=typeof c.data==='string'?c.data:JSON.stringify(c.data||{});
   }
   const {address}=await dns.lookup(url.hostname,{family:4});
+  signal?.throwIfAborted();
   if (!publicIP(address)) throw Error('地址拦截：非公网或本机');
   // 固定本次已核验的地址，TLS 仍校验原始主机名。
   const res=await new Promise((resolve,reject)=>{
     const req=https.request(url,{method,headers,agent:false,family:4,rejectUnauthorized:true,
       lookup:(_h,_o,cb)=>cb(null,address,4),
-      signal:audio?undefined:AbortSignal.timeout(9000)},resolve);
+      signal:audio?signal:AbortSignal.timeout(9000)},response=>{
+      // 若响应头后立即断开，异步迭代仍能读出已记录的流错误。
+      if (audio) response.on?.('error',()=>{});
+      resolve(response);
+    });
     req.on('error',reject);
     req.setTimeout(12000,()=>req.destroy(Error('连接超时')));
     req.end(body);
@@ -91,12 +112,12 @@ async function request(id, c, purpose='api', hops=0) {
   const status=res.statusCode;
   if (status>=300 && status<400 && res.headers.location) {
     res.destroy();
-    if(hops>=4 || method!=='GET') throw Error('拒绝重定向');
+    if(hops>=4 || method!=='GET' || url.href===resume?.url) throw Error('拒绝重定向');
     const next=audio && platformHost(id,url.hostname) ? 'mediaRedirect' : audio?'audio':purpose;
-    return request(id,{url:new URL(res.headers.location,url).href,headers},next,hops+1);
+    return requestURL(id,{url:new URL(res.headers.location,url).href,headers},next,hops+1,options);
   }
   if (status<200 || status>=300) { res.destroy();throw Error('HTTP '+status); }
-  if (audio) return {stream:res, hostname:url.hostname};
+  if (audio) return {stream:res, hostname:url.hostname, url:url.href};
   // 取链请求有时直接跳到音频。只交回已验证的地址，播放阶段重新校验并流式读取。
   const mediaHost=(id==='migu' && url.hostname==='freetyst.nf.migu.cn') ||
     (id==='netease' && url.hostname.endsWith('.music.126.net'));
@@ -116,4 +137,4 @@ async function request(id, c, purpose='api', hops=0) {
   try { data=JSON.parse(data); } catch {}
   return {data,status,headers:{'content-type':res.headers['content-type']}};
 }
-module.exports={request,target,publicIP,platforms};
+module.exports={request,requestAudio,target,publicIP,platforms};

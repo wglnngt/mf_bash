@@ -2,11 +2,12 @@
 
 const {spawn} = require('node:child_process');
 const {join} = require('node:path');
-const {statSync} = require('node:fs');
+const {accessSync, constants, statSync} = require('node:fs');
 const readline = require('node:readline');
 const {Queue} = require('./ui-queue');
 const {screen, clean, pageSize} = require('./ui-screen');
 const {parseLrc, lineAt} = require('./lyric');
+const {openAudioBuffer} = require('./audio-buffer');
 const playerEntry = join(__dirname, '..', '..', 'mf.js');
 const updateEntry = join(__dirname, '..', 'plugins', 'update-plugins.js');
 
@@ -14,23 +15,20 @@ const updateEntry = join(__dirname, '..', 'plugins', 'update-plugins.js');
 function findPlayer() {
   for (const name of ['mpv','ffplay'])
     for (const dir of (process.env.PATH||'').split(':')) {
-      try { if (statSync(join(dir,name)).isFile()) return name; } catch {}
+      const path = join(dir,name);
+      try {
+        accessSync(path, constants.X_OK);
+        if (statSync(path).isFile()) return name;
+      } catch {}
     }
   return 'ffplay';
 }
 
-function playerCommand() {
-  const bin = findPlayer();
-  const args = bin === 'mpv'
-    // --term-status-msg 复刻 ffplay -stats 的“秒数 M-A:”进度行，供进度条和歌词解析。
-    ? ['--no-video','--terminal=yes','--input-terminal=no',
-       '--term-status-msg=${=time-pos} M-A:','-']
-    : ['-hide_banner','-loglevel','info','-stats','-nodisp',
-       '-autoexit','-vn','-protocol_whitelist','pipe','-i','pipe:0'];
-  return {bin, args};
-}
-
-const [source, initial] = process.argv.slice(2);
+const [source, initial, bufferPath] = process.argv.slice(2);
+const seekStep = 5;
+let audioBuffer;
+try { if (bufferPath) audioBuffer = openAudioBuffer(bufferPath); }
+catch {} // 缓冲不可用不阻止原有管道播放。
 const queue = new Queue();
 const state = {
   queue, source, query:'', input:'', editing:!initial, loading:null,
@@ -117,6 +115,7 @@ function stop(status = '已停止') {
   state.playing = null;
   state.status = status;
   if (!active) return;
+  active.cache?.stop();
   signal(active.player, 'SIGKILL');
   signal(active.producer, 'SIGKILL');
   signal(active.lyricChild, 'SIGKILL');
@@ -150,20 +149,19 @@ function play() {
   stop();
   state.seconds = 0;
   state.status = '缓冲中';
-  const opts = {detached:true, stdio:['pipe','pipe','pipe']};
   const producer = spawn(process.execPath, [playerEntry,'play'],
-    {...opts, stdio:[...opts.stdio,'ipc']});
-  const {bin:playerBin, args:playerArgs} = playerCommand();
-  const player = spawn(playerBin, playerArgs, opts);
+    {detached:true, stdio:['pipe','pipe','pipe','ipc']});
   const track = queue.current;
-  const active = {player, producer, decoded:false, paused:false, error:'',
+  const active = {producer, bin:findPlayer(), decoded:false, paused:false, error:'', pending:null,
     lyricChild:null, lyricLines:[], lyricIndex:-1, lyricStatus:'正在加载歌词…'};
   state.playing = active;
   const remember = e => { active.error = clean(e.message); };
   producer.on('error', remember);
-  player.on('error', remember);
+  producer.stdout.on('error', e => {
+    remember(e);
+    finish(active, false);
+  });
   producer.stdin.on('error', remember);
-  player.stdin.on('error', e => { if (e.code !== 'EPIPE') remember(e); });
   producer.stderr.setEncoding('utf8').on('data', msg => { active.error = clean(msg).slice(0,120); });
   producer.once('message', ({lyricsMatch}) => {
     if (state.playing !== active) return;
@@ -173,57 +171,150 @@ function play() {
       draw();
     }
   });
-  producer.stdin.end(JSON.stringify(track));
-  producer.stdout.pipe(player.stdin);
-  let pending = '';
-  player.stderr.setEncoding('utf8').on('data', chunk => {
-    if (state.playing !== active) return;
-    const lines = (pending + chunk).split(/[\r\n]/);
-    pending = lines.pop().slice(-256);
-    if (active.paused) return;
-    for (const line of lines) {
-      // mpv 的状态行带 ANSI 控制序列，去掉后再匹配进度秒数。
-      const plain = line.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
-      const match = /(-?\d+\.\d+)\s+M-A:/.exec(plain);
-      if (!match) continue;
-      const seconds = Math.max(0, Number(match[1]));
-      const index = lineAt(active.lyricLines, seconds);
-      const changed = Math.floor(seconds) !== Math.floor(state.seconds) || index !== active.lyricIndex;
-      state.seconds = seconds;
-      active.lyricIndex = index;
-      if (!active.decoded || changed) {
-        active.decoded = true;
-        state.status = '播放中';
-        draw();
-      }
-    }
-  });
+  try {
+    active.cache = audioBuffer?.track(producer.stdout, () => {
+      active.seekNotice = '已达缓冲上限，本曲仅顺序播放';
+      if (active.pending?.restore) restorePosition(active, active.pending.from);
+      draw();
+    }, () => {
+      active.error = '音频缓冲读写失败';
+      finish(active, false);
+    });
+  } catch {
+    audioBuffer.close();
+    audioBuffer = null;
+  }
+  if (!active.cache) active.seekNotice = '缓冲不可用，本曲仅顺序播放';
   producer.on('close', code => {
+    active.producerDone = true;
     if (code !== 0 && !active.error) active.error = '音源中断';
+    if (active.drained) finishPlayer(active);
   });
+  startPlayer(active, 0);
+  producer.stdin.end(JSON.stringify(track));
+}
+
+function startPlayer(active, position) {
+  const mpv = active.bin === 'mpv';
+  const trim = `asetpts=PTS-STARTPTS,atrim=start=${position}`;
+  // mpv 的时钟保留裁剪后的原时间戳；ffplay 的时钟从定位点归零。
+  const args = mpv
+    ? ['--no-video','--terminal=yes','--input-terminal=no','--term-status-msg=${=audio-pts} M-A:',
+       ...(position ? [`--af=lavfi=graph=[${trim}]`] : []),'-']
+    : ['-hide_banner','-loglevel','info','-stats','-nodisp','-autoexit','-vn',
+       ...(position ? ['-af',`${trim},asetpts=PTS-STARTPTS`] : []),
+       '-protocol_whitelist','pipe','-i','pipe:0'];
+  const player = spawn(active.bin, args, {detached:true, stdio:['pipe',mpv ? 'pipe' : 'ignore','pipe']});
+  active.player = player;
+  active.drained = false;
+  const current = () => state.playing === active && active.player === player;
+  const remember = e => { if (current()) active.error = clean(e.message); };
+  player.on('error', remember);
+  player.stdin.on('error', e => { if (e.code !== 'EPIPE') remember(e); });
+  if (active.cache) active.cache.attach(player.stdin);
+  else active.producer.stdout.pipe(player.stdin);
+  let decoded = false;
+  function readClock(stream) {
+    let pending = '';
+    stream.setEncoding('utf8').on('data', chunk => {
+      if (!current()) return;
+      const lines = (pending + chunk).split(/[\r\n]/);
+      pending = lines.pop().slice(-256);
+      if (active.paused) return;
+      for (const line of lines) {
+        // mpv 的状态行可能带 ANSI 控制序列。
+        const plain = mpv ? line.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '') : line;
+        const match = /^\s*(-?\d+(?:\.\d+)?)\s+M-A:/.exec(plain);
+        if (!match) continue;
+        const seconds = mpv ? Math.max(position, Number(match[1])) : position + Math.max(0, Number(match[1]));
+        const index = lineAt(active.lyricLines, seconds);
+        const changed = Math.floor(seconds) !== Math.floor(state.seconds) || index !== active.lyricIndex;
+        state.seconds = seconds;
+        active.lyricIndex = index;
+        if (!decoded || changed) {
+          active.decoded = decoded = true;
+          active.pending = null;
+          state.status = '播放中';
+          draw();
+        }
+      }
+    });
+  }
+  if (mpv) readClock(player.stdout);
+  readClock(player.stderr);
   player.on('close', code => {
-    // 主动停止或切歌后，旧进程的退出事件不能推进当前队列。
-    if (state.playing !== active) return;
-    const ok = code === 0 && active.decoded && !active.error;
-    const failedTitle = queue.current.song.title;
-    stop(ok ? '已播完' : '播放失败');
-    if (queue.advance(ok ? 'end' : 'failure')) {
-      state.notice = ok ? '' : (active.error || '无法解码') + ' · 已跳过 ' + failedTitle;
-      play();
-    } else if (!ok) {
-      state.notice = (active.error || '无法解码') + ' · 无可继续播放的歌曲';
-    }
-    draw();
+    if (!current()) return;
+    if (!player.stdin.writableEnded || (code !== 0 && !(mpv && !decoded && active.pending?.restore)))
+      return finish(active, false);
+    // 播放器可能在 Node 报告下载退出状态之前读到 EOF。
+    active.drained = {decoded, code};
+    if (active.producerDone) finishPlayer(active);
   });
+}
+
+function finishPlayer(active) {
+  if (state.playing !== active) return;
+  if (!active.error && !active.drained.decoded && active.pending?.restore) {
+    active.seekNotice = active.drained.code ? '定位未完成，保留原播放位置' : '已到音源末尾，保留原播放位置';
+    restorePosition(active, active.pending.from);
+    draw();
+  } else finish(active, active.drained.decoded && !active.error);
+}
+
+function finish(active, ok) {
+  if (state.playing !== active) return;
+  const failedTitle = queue.current.song.title;
+  stop(ok ? '已播完' : '播放失败');
+  if (queue.advance(ok ? 'end' : 'failure')) {
+    state.notice = ok ? '' : (active.error || '无法解码') + ' · 已跳过 ' + failedTitle;
+    play();
+  } else if (!ok) {
+    state.notice = (active.error || '无法解码') + ' · 无可继续播放的歌曲';
+  }
+  draw();
+}
+
+function seekTo(active, position, from, restore) {
+  const old = active.player;
+  active.player = null;
+  active.drained = false;
+  active.cache.attach(null);
+  signal(old, 'SIGKILL');
+  active.pending = {target:position, from, restore};
+  if (active.paused) {
+    state.seconds = position;
+    active.lyricIndex = lineAt(active.lyricLines, position);
+  } else {
+    state.status = '定位中';
+    startPlayer(active, position);
+  }
+}
+
+function restorePosition(active, position) {
+  seekTo(active, position, position, false);
+}
+
+function seek(delta) {
+  const active = state.playing;
+  if (!active?.decoded || !active.cache || active.cache.limited) return;
+  const position = active.pending?.target ?? state.seconds;
+  const target = Math.round(Math.max(0, position + delta) * 100) / 100;
+  if (target === position) return;
+  active.seekNotice = '';
+  seekTo(active, target, active.pending?.from ?? position, true);
 }
 
 function togglePause() {
   const active = state.playing;
   if (!active?.decoded) return;
   active.paused = !active.paused;
+  if (!active.paused && active.pending && !active.player) {
+    state.status = '定位中';
+    startPlayer(active, active.pending.target);
+    return;
+  }
   signal(active.player, active.paused ? 'SIGSTOP' : 'SIGCONT');
-  signal(active.producer, active.paused ? 'SIGSTOP' : 'SIGCONT');
-  state.status = active.paused ? '已暂停' : '播放中';
+  state.status = active.paused ? '已暂停' : active.pending ? '定位中' : '播放中';
 }
 
 function move(delta) {
@@ -265,6 +356,7 @@ function handleKey(text, key) {
         play();
         break;
       case 'space': togglePause(); break;
+      case '<': case '>': seek(text === '<' ? -seekStep : seekStep); break;
       case 'm': queue.changeMode(); break;
       case 's': stop(); state.notice = ''; break;
       case 'u':
@@ -286,6 +378,7 @@ function handleKey(text, key) {
 
 process.on('exit', () => {
   stop();
+  audioBuffer?.close();
   signal(state.loading?.child, 'SIGKILL');
   if (process.stdin.isTTY) process.stdin.setRawMode(false);
 });

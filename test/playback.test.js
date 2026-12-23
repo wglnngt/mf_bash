@@ -1,8 +1,52 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const {spawnSync} = require('node:child_process');
+const {once} = require('node:events');
+const {join} = require('node:path');
+const {setImmediate: nextTurn} = require('node:timers/promises');
+const {Readable, Writable} = require('node:stream');
 const {target, publicIP, request} = require('../src/plugins/net');
 const {describe, failure} = require('../src/plugins/errors');
+const {playMedia} = require('../src/plugins/audio');
+
+test('mf.js play 中途断流后仍在同一输出管道交付完整音频',()=>{
+  const probe=spawnSync(process.execPath,['-e',String.raw`
+    const assert=require('node:assert/strict');
+    const {Readable}=require('node:stream');
+    const {setImmediate}=require('node:timers/promises');
+    const store=require('./src/plugins/plugin-store');
+    store.installedSnapshot=()=> 'bundled';
+    store.callPlugin=async()=>({url:'https://m701.music.126.net/song.mp3'});
+    require('node:dns').promises.lookup=async()=>({address:'8.8.8.8'});
+    require('node:https').request=(url,{headers},response)=>({
+      on(){},setTimeout(){},end(){
+        const partial=!!headers.range;
+        if(partial) {
+          assert.equal(headers.range,'bytes=3-');
+          assert.equal(headers['if-range'],'"original"');
+        }
+        const stream=Readable.from((async function*(){
+          yield Buffer.from(partial?'defghi':'abc');
+          if(!partial){
+            await setImmediate();
+            throw Object.assign(Error('aborted'),{code:'ECONNRESET'});
+          }
+        })(),{objectMode:false});
+        Object.assign(stream,{statusCode:partial?206:200,complete:partial,headers:{
+          'content-type':'audio/mpeg',etag:'"original"','content-length':partial?'6':'9',
+          ...(partial?{'content-range':'bytes 3-8/9'}:{})
+        }});
+        response(stream);
+      }
+    });
+    process.argv.push('mf.js','play');
+    require('./mf.js');
+  `],{cwd:join(__dirname,'..'),input:JSON.stringify({id:'netease',song:{id:1}}),encoding:'utf8',timeout:5000});
+  assert.ifError(probe.error);
+  assert.equal(probe.stdout,'abcdefghi',probe.stderr);
+  assert.equal(probe.status,0,probe.stderr);
+});
 
 test('B 站媒体 8082 仅向已核实的 HTTPS CDN 开放', () => {
   const cdn = 'https://xy124x161x167x218xy.mcdn.bilivideo.cn:8082/audio';
@@ -68,6 +112,161 @@ function mockNetwork(t, responses) {
   return calls;
 }
 const redirect=location=>({statusCode:302,headers:{location},destroy(){}});
+
+const audioURL='https://www.kuwo.cn/song.mp3';
+const initialURL='https://www.kuwo.cn/link';
+const audioHeaders={'content-type':'audio/mpeg',etag:'"original"','content-length':'9'};
+const partialHeaders={'content-range':'bytes 3-8/9','content-length':'6'};
+function mediaBody(statusCode,data,headers={},broken=false) {
+  const stream=Readable.from((async function*(){
+    yield Buffer.from(data);
+    if (broken) {
+      await nextTurn();
+      throw Object.assign(Error('aborted'),{code:'ECONNRESET'});
+    }
+  })(),{objectMode:false});
+  return Object.assign(stream,{statusCode,headers:{...audioHeaders,...headers},complete:!broken});
+}
+function collectAudio() {
+  const chunks=[];
+  const output=new Writable({write(chunk,_,done){chunks.push(chunk);done();}});
+  return {output,text:()=>Buffer.concat(chunks).toString()};
+}
+
+test('续传只向同一最终 URL 发送范围和版本，第二次用新偏移',async t=>{
+  const calls=mockNetwork(t,[redirect(audioURL), mediaBody(200,'abc',{},true),
+    redirect(audioURL), mediaBody(206,'def',partialHeaders,true),
+    redirect(audioURL), mediaBody(206,'ghi',{'content-range':'bytes 6-8/9','content-length':'3'})]);
+  const {output,text}=collectAudio();
+  await playMedia('kuwo',{url:initialURL,headers:{'If-Range':'"ignored"'}},output);
+  assert.equal(text(),'abcdefghi');
+  assert.deepEqual(calls.map(({url,opts:{headers}})=>[url.href,headers.range,headers['if-range']]),[
+    [initialURL,undefined,undefined],[audioURL,undefined,undefined],
+    [initialURL,undefined,undefined],[audioURL,'bytes=3-','"original"'],
+    [initialURL,undefined,undefined],[audioURL,'bytes=6-','"original"']
+  ]);
+});
+
+test('拒绝从头发送、错位、版本变化、编码变化和 416，不写入任何错误片段',async t=>{
+  for(const [name,status,headers] of [
+    ['忽略范围',200,{}], ['无效范围',416,{}],
+    ['偏移不同',206,{'content-range':'bytes 4-8/9'}],
+    ['总长不同',206,{'content-range':'bytes 3-8/10'}],
+    ['响应长度不同',206,{'content-length':'5'}],
+    ['版本不同',206,{etag:'"new"'}], ['有内容编码',206,{'content-encoding':'gzip'}],
+    ['多段',206,{'content-type':'multipart/byteranges'}]
+  ]) await t.test(name,async st=>{
+    const part=mediaBody(status,'wrong',{...partialHeaders,...headers});
+    const calls=mockNetwork(st,[mediaBody(200,'abc',{},true),part]);
+    const {output,text}=collectAudio();
+    await assert.rejects(playMedia('kuwo',{url:audioURL},output),/续传/);
+    assert.equal(calls.length,2);
+    assert.equal(text(),'abc');
+    assert.ok(part.destroyed);
+  });
+});
+
+test('续传源变更：拒绝媒体自身再重定向，中转改指其他 URL 时不发送条件',async t=>{
+  await t.test('最终地址变化',async st=>{
+    const different=audioURL+'?variant=new';
+    const calls=mockNetwork(st,[redirect(audioURL),mediaBody(200,'abc',{},true),
+      redirect(different),mediaBody(206,'wrong',partialHeaders)]);
+    const {output,text}=collectAudio();
+    await assert.rejects(playMedia('kuwo',{url:initialURL},output),/续传响应不匹配/);
+    assert.equal(calls.at(-1).url.href,different);
+    assert.equal(calls.at(-1).opts.headers.range,undefined);
+    assert.equal(calls.at(-1).opts.headers['if-range'],undefined);
+    assert.equal(text(),'abc');
+  });
+  await t.test('最终地址发出跳转',async st=>{
+    const calls=mockNetwork(st,[mediaBody(200,'abc',{},true),redirect(audioURL+'?variant=new')]);
+    const {output,text}=collectAudio();
+    await assert.rejects(playMedia('kuwo',{url:audioURL},output),/音源续传失败/);
+    assert.equal(calls.length,2);
+    assert.equal(text(),'abc');
+  });
+});
+
+test('第三次中断、首包前中断和无强校验的音源不再续传',async t=>{
+  await t.test('重试上限',async st=>{
+    const calls=mockNetwork(st,[mediaBody(200,'abc',{},true),
+      mediaBody(206,'de',partialHeaders,true),
+      mediaBody(206,'fg',{'content-range':'bytes 5-8/9','content-length':'4'},true)]);
+    const {output,text}=collectAudio();
+    await assert.rejects(playMedia('kuwo',{url:audioURL},output),/已达续传上限/);
+    assert.equal(calls.length,3);
+    assert.equal(text(),'abcdefg');
+  });
+  for(const [name,data,headers] of [['无强 ETag','abc',{etag:'W/"original"'}],
+    ['未收到内容','',{}],['总长未知','abc',{'content-length':undefined}]]) await t.test(name,async st=>{
+    const calls=mockNetwork(st,[mediaBody(200,data,headers,true)]);
+    const {output,text}=collectAudio();
+    await assert.rejects(playMedia('kuwo',{url:audioURL},output),/音源传输中断/);
+    assert.equal(calls.length,1);
+    assert.equal(text(),data);
+  });
+  await t.test('正常结束的试听响应',async st=>{
+    const calls=mockNetwork(st,[mediaBody(200,'abc',{'content-length':'3',etag:undefined})]);
+    const {output,text}=collectAudio();
+    await playMedia('kuwo',{url:audioURL},output);
+    assert.equal(calls.length,1);
+    assert.equal(text(),'abc');
+  });
+});
+
+test('慢读时先开始播、预读有界，关闭播放器停止读取且不续传',async t=>{
+  const chunkBytes=64*1024;
+  const bodyBytes=12*1024**2;
+  let bytes=0, ack;
+  const firstWrite=new Promise(resolve=>{ack=resolve;});
+  const body=Readable.from((async function*(){
+    for(let i=0;i<bodyBytes/chunkBytes;i++){
+      bytes+=chunkBytes;
+      yield Buffer.alloc(chunkBytes);
+    }
+  })(),{objectMode:false});
+  Object.assign(body,{statusCode:200,complete:false,headers:{...audioHeaders,'content-length':String(bodyBytes)}});
+  const calls=mockNetwork(t,[body]);
+  const output=new Writable({highWaterMark:1,write(_chunk,_,done){ack(done);}});
+  const result=playMedia('kuwo',{url:audioURL},output);
+  const end=assert.rejects(result,{code:'EPIPE'});
+  const done=await firstWrite;
+  await nextTurn();
+  assert.ok(bytes>=8*1024**2 && bytes<=8*1024**2+5*chunkBytes,`预读 ${bytes} 字节`);
+  output.destroy(Object.assign(Error('播放器已关闭'),{code:'EPIPE'}));
+  done();
+  await end;
+  assert.ok(body.destroyed);
+  assert.ok(calls[0].opts.signal.aborted);
+  assert.equal(calls.length,1);
+});
+
+test('播放器在等续传响应头时退出，立即取消本次请求',async t=>{
+  let pending;
+  const requested=new Promise(resolve=>{pending=resolve;});
+  const calls=mockNetwork(t,[mediaBody(200,'abc',{},true)]);
+  const mocked=require('node:https').request;
+  t.mock.method(require('node:https'),'request',(url,opts,reply)=>{
+    if (!opts.headers.range) return mocked(url,opts,reply);
+    let onError;
+    return {
+      on(_type,handler){onError=handler;},setTimeout(){},end(){
+        opts.signal.addEventListener('abort',()=>onError(Error('已取消')),{once:true});
+        pending(opts);
+      }
+    };
+  });
+  const {output,text}=collectAudio();
+  const result=assert.rejects(playMedia('kuwo',{url:audioURL},output),{code:'EPIPE'});
+  const opts=await requested;
+  const cancellation=once(opts.signal,'abort');
+  output.destroy(Object.assign(Error('播放器退出'),{code:'EPIPE'}));
+  await cancellation;
+  await result;
+  assert.equal(text(),'abc');
+  assert.equal(calls.length,1);
+  assert.equal(opts.headers.range,'bytes=3-');
+});
 
 test('跳转逐次核验域名、DNS 与公网 IP 的来源，认证不可关闭',async t=>{
   const cdn='https://8.8.8.8/song';

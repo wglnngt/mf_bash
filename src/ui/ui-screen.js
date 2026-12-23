@@ -85,12 +85,12 @@ function screen(state, columns, rows) {
     if (lyricRows(rows) === 2) add(2, '  ' + (lines[index + 1]?.text ?? ''));
   }
   if (divider || !update) {
-    add(loading || notice ? 5 : 2, '  ' + (loading ? '正在加载第 ' + loading.page + ' 批结果…' :
-      notice || (!query ? '可按歌曲名、歌手或组合关键词搜索' : state.end ? '已加载全部结果' : '页码后 + 表示可继续加载')));
+    add(loading || notice || playing?.seekNotice ? 5 : 2, '  ' + (loading ? '正在加载第 ' + loading.page + ' 批结果…' :
+      notice || playing?.seekNotice || (!query ? '可按歌曲名、歌手或组合关键词搜索' : state.end ? '已加载全部结果' : '页码后 + 表示可继续加载')));
   }
   if (update) add(update.style, '  ' + update.text);
   add(1, editing ? '  Enter 搜索   Esc 取消' : wide ? '  ↑↓ 选歌    ←→ 翻页    Enter 播放    / 搜索    q 退出' : '  ↑↓选歌 ←→翻页 回车播放 /搜索 q退出');
-  add(2, editing ? '  Ctrl+U 清空输入   Ctrl+C 退出' : wide ? '  空格 暂停/继续    [ ] 切歌    m 播放模式    s 停止    u 更新插件' : '  空格暂停/继续 [ ]切歌 m模式 s停止 u更新');
+  add(2, editing ? '  Ctrl+U 清空输入   Ctrl+C 退出' : wide ? '  空格 暂停/继续  [ ] 切歌  < > 快退/快进 5秒  m 模式  s 停止  u 更新' : ' 空格暂停 []切歌 <>±5秒 m模式 s停止 u更新');
   return out.join('\n') + '\n\n';
 }
 
