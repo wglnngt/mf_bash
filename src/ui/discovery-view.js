@@ -1,18 +1,44 @@
 'use strict';
 
 const {pluginIds}=require('../plugins/plugin-store');
-const {Queue}=require('./ui-queue');
 const defaultTag={id:'',title:'默认推荐'};
 const blank=(kind,props={})=>({kind,items:[],selected:0,page:0,end:true,notice:'',...props});
 
-function createDiscovery({source,library,load,draw,random=Math.random}) {
+const norm=value=>typeof value==='string'?value.normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase():'';
+const artistOf=song=>typeof song?.artist==='string'?song.artist:Array.isArray(song?.artists)?song.artists.join(' / '):'';
+function matchLevel(entry,row) {
+  if (!row || row.id!==entry?.id) return 0;
+  const title=norm(entry?.song?.title);
+  if (!title || norm(row?.song?.title)!==title) return 0;
+  const artist=norm(artistOf(entry?.song));
+  if (artist && norm(artistOf(row?.song))===artist) {
+    const album=norm(entry?.song?.album);
+    return album && norm(row?.song?.album)===album?3:2;
+  }
+  return 1;
+}
+// 同名同平台的结果按 歌名/演唱者/专辑全符 > 歌名+演唱者 > 仅歌名 的顺序尝试。
+function rankMatches(entry,items) {
+  return (items||[]).map((row,index)=>({row,index,level:matchLevel(entry,row)}))
+    .filter(x=>x.level>0)
+    .sort((a,b)=>b.level-a.level||a.index-b.index)
+    .map(x=>x.row);
+}
+function validMatch(row) {
+  const key=row?.song?.id, title=row?.song?.title;
+  return (Number.isSafeInteger(key) || (typeof key==='string' && key.trim())) &&
+    typeof title==='string' && title.trim();
+}
+
+function createDiscovery({source,library,load,draw,random=Math.random,playMatch,onListPlay}) {
   let platform=source==='all'?'netease':source;
-  let view=null, pending, recommended, lastPick;
+  let view=null, pending, matching, recommended, lastPick;
   const history=[];
   if (source==='all') {
     try { platform=library.read().platform||platform; } catch {} // 损坏的收藏不阻止浏览。
   }
   function show(next) {
+    cancelMatch();
     const previous=pending;
     pending=null;
     previous?.cancel?.();
@@ -71,15 +97,48 @@ function createDiscovery({source,library,load,draw,random=Math.random}) {
     fetch(next,kind,entry.item,1,shuffled?shuffle:undefined);
   }
   function requestPlayback(next) {
-    if (!next.items.length) return;
-    // 候选队列独立于正在播放的队列。音乐库按平台和歌曲标识匹配获授权的曲目。
-    const candidate=new Queue();
-    candidate.select(next.items,next.selected);
-    if (!library.playQueue) {
-      next.notice='未接入获授权的音乐库，无法从此页播放；按 F 收藏或取消收藏';
-      return;
-    }
-    next.notice=library.playQueue(candidate)?'':'音乐库中没有可播放的匹配曲目';
+    if (!next.items.length) return false;
+    const started=library.playQueue(next);
+    if (started) onListPlay?.(next);
+    next.notice=started?'':library.connected?'没有可继续播放的匹配曲目':'未接入授权音乐库，回车可查找歌曲';
+    return started;
+  }
+  function cancelMatch() {
+    const request=matching;
+    matching=null;
+    request?.cancel?.();
+  }
+  function searchTrack(entry) {
+    cancelMatch();
+    const {id,song}=entry;
+    const origin=view;
+    origin.notice='';
+    const request={};
+    matching=request;
+    request.cancel=load(id,'search',song.title.trim(),1,(error,result)=>{
+      if (matching!==request) return;
+      matching=null;
+      if (origin.items[origin.selected]!==entry) return;
+      if (error) origin.notice=error;
+      else {
+        const ranked=rankMatches(entry,result.items);
+        if (!ranked.length) origin.notice='同平台搜索没有返回歌曲';
+        else {
+          let started=false, invalid=0;
+          for (const match of ranked) {
+            if (!validMatch(match)) { invalid++; continue; }
+            if (playMatch ? playMatch(match,origin) : library.playQueue({items:[match],selected:0})) {
+              started=true;
+              break;
+            }
+          }
+          if (started) origin.notice='';
+          else if (invalid===ranked.length) origin.notice='搜索结果均无效，已跳过';
+          else origin.notice=library.connected?'已找到歌曲，库内没有对应音频':'已找到歌曲，未接入授权音乐库';
+        }
+      }
+      draw();
+    });
   }
   function shuffle(next,restoring) {
     for (let i=next.items.length-1;i>0;i--) {
@@ -120,6 +179,7 @@ function createDiscovery({source,library,load,draw,random=Math.random}) {
     try {
       const result=library.toggle(entry);
       if (view?.kind==='favorites') {
+        cancelMatch();
         view.items=result.favorites;
         view.selected=Math.max(0,Math.min(view.selected,view.items.length-1));
       }
@@ -148,7 +208,9 @@ function createDiscovery({source,library,load,draw,random=Math.random}) {
       }
       case 'tags': recommendations(entry.item); break;
       case 'recommend': case 'charts': detail(entry,view); break;
-      case 'playlist': case 'chart': case 'favorites': requestPlayback(view); break;
+      case 'playlist': case 'chart': case 'favorites':
+        searchTrack(entry);
+        break;
     }
   }
   function move(delta) {
@@ -157,7 +219,11 @@ function createDiscovery({source,library,load,draw,random=Math.random}) {
       const page=view.page+1;
       if (view.kind==='recommend') recPage(view,page);
       else if (view.entry) fetch(view,view.kind,view.entry.item,page);
-    } else view.selected=Math.max(0,Math.min(to,view.items.length-1));
+    } else {
+      const selected=Math.max(0,Math.min(to,view.items.length-1));
+      if (selected!==view.selected) cancelMatch();
+      view.selected=selected;
+    }
   }
   function handle(key,size) {
     if (key==='d') { open(); return true; }
@@ -202,4 +268,4 @@ function createDiscovery({source,library,load,draw,random=Math.random}) {
   };
 }
 
-module.exports={createDiscovery};
+module.exports={createDiscovery,rankMatches,validMatch};

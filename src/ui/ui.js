@@ -8,7 +8,7 @@ const {screen, clean, pageSize} = require('./ui-screen');
 const {parseLrc, lineAt} = require('./lyric');
 const {openAudioBuffer} = require('./audio-buffer');
 const {openLibrary} = require('./library');
-const {createDiscovery} = require('./discovery-view');
+const {createDiscovery, rankMatches, validMatch} = require('./discovery-view');
 const playerEntry = join(__dirname, '..', '..', 'mf.js');
 const updateEntry = join(__dirname, '..', 'plugins', 'update-plugins.js');
 
@@ -23,7 +23,18 @@ const state = {
   selected:0, items:[], size:1, batch:0, end:true,
   playing:null, status:'待播放', seconds:0, notice:'', update:null
 };
-const discovery = createDiscovery({source,library:openLibrary(),load:loadDiscovery,draw});
+const playback = {
+  queue,
+  // 插件搜索返回的歌曲就是可播放的候选：按平台与歌曲标识确认，不信任列表里的链接或插件参数。
+  lookup(id, key, song) {
+    const valid=song && (Number.isSafeInteger(song.id) || (typeof song.id==='string' && song.id.trim()));
+    return valid && String(song.id) === key ? {id, song} : null;
+  },
+  play,
+};
+const discovery = createDiscovery({source,library:openLibrary(undefined, playback),load:loadDiscovery,draw,playMatch:playMatchedSource,
+  onListPlay:next=>{queue.source=next.items.slice();}});
+let sourceSearch = null;
 
 function draw() {
   const {columns=80, rows=24} = process.stderr;
@@ -39,8 +50,9 @@ function signal(child, name) {
 }
 
 function loadDiscovery(platform, op, item, page, done) {
-  const args=[playerEntry,'discover',platform,op];
-  if (item) args.push(String(page));
+  const search=op==='search';
+  const args=search ? [playerEntry,'search',platform,item,String(page)] : [playerEntry,'discover',platform,op];
+  if (!search && item) args.push(String(page));
   const child=spawn(process.execPath,args,{detached:true,stdio:['pipe','pipe','pipe']});
   let data='', errors='';
   child.stdout.setEncoding('utf8').on('data',chunk=>{data+=chunk;});
@@ -48,14 +60,65 @@ function loadDiscovery(platform, op, item, page, done) {
   child.on('error',()=>{errors='无法启动插件进程';});
   child.stdin.on('error',()=>{});
   child.on('close',code=>{
-    if (code!==0) return done(clean(errors.trim()).slice(0,100)||'发现请求失败');
+    if (code!==0) return done(clean(errors.trim()).slice(0,100)||(search?'搜索失败':'发现请求失败'));
     let result;
     try { result=JSON.parse(data); } catch {}
     if (!Array.isArray(result?.items)) return done('发现结果格式不兼容');
     done(null,result);
   });
-  child.stdin.end(item?JSON.stringify(item):undefined);
+  child.stdin.end(!search && item?JSON.stringify(item):undefined);
   return ()=>signal(child,'SIGKILL');
+}
+
+function cancelSourceSearch() {
+  const request = sourceSearch;
+  sourceSearch = null;
+  request?.cancel?.();
+}
+
+// 来源清单里的条目可能只有展示元数据，沿用发现页的回车流程重新按歌名搜索。
+function searchSourceEntry() {
+  cancelSourceSearch();
+  const source = queue.source;
+  const entry = source?.[queue.index];
+  const title = typeof entry?.song?.title === 'string' ? entry.song.title.trim() : '';
+  if (!entry || !title) { state.notice = '来源歌曲缺少歌名'; draw(); return; }
+  const id = entry.id;
+  const request = {};
+  sourceSearch = request;
+  request.cancel = loadDiscovery(id, 'search', title, 1, (error, result) => {
+    if (sourceSearch !== request) return;
+    sourceSearch = null;
+    if (queue.source !== source) return;
+    if (error) state.notice = error;
+    else {
+      const ranked = rankMatches(entry, result.items);
+      if (!ranked.length) state.notice = '同平台搜索没有返回歌曲';
+      else {
+        let started = false, invalid = 0;
+        for (const match of ranked) {
+          if (!validMatch(match)) { invalid++; continue; }
+          queue.items[queue.index] = match;
+          state.notice = '';
+          play();
+          started = true;
+          break;
+        }
+        if (!started) state.notice = invalid === ranked.length ? '搜索结果均无效，已跳过' : '已找到歌曲，库内没有对应音频';
+      }
+    }
+    draw();
+  });
+}
+
+// searchTrack 匹配到同平台结果后，把整张来源清单保留为队列，后续按播放模式继续。
+function playMatchedSource(match, origin) {
+  cancelSourceSearch();
+  const items = origin.items.slice();
+  items[origin.selected] = match;
+  const started = queue.playQueue({items, selected:origin.selected}, () => play());
+  if (started) queue.source = origin.items.slice();
+  return started;
 }
 
 function startSearch(query, page = 1) {
@@ -65,6 +128,8 @@ function startSearch(query, page = 1) {
   state.loading = {child,page};
   state.notice = '';
   if (page === 1) {
+    cancelSourceSearch();
+    queue.source = null;
     state.query = query;
     state.items = [];
     state.selected = state.batch = 0;
@@ -120,6 +185,7 @@ function startUpdate() {
 }
 
 function stop(status = '已停止') {
+  cancelSourceSearch();
   const active = state.playing;
   state.playing = null;
   state.status = status;
@@ -263,7 +329,8 @@ function finish(active, ok) {
   stop(ok ? '已播完' : '播放失败');
   if (queue.advance(ok ? 'end' : 'failure')) {
     state.notice = ok ? '' : (active.error || '无法解码') + ' · 已跳过 ' + failedTitle;
-    play();
+    if (queue.source) searchSourceEntry();
+    else play();
   } else if (!ok) {
     state.notice = (active.error || '无法解码') + ' · 无可继续播放的歌曲';
   }
@@ -361,10 +428,12 @@ function handleKey(text, key) {
       case 'left': case 'p': move(-state.size); break;
       case 'right': case 'n': move(state.size - state.selected % state.size); break;
       case 'return': case 'enter':
-        if (!state.items.length) return;
-        queue.select(state.items, state.selected);
-        state.notice = '';
-        play();
+        cancelSourceSearch();
+        queue.source = null;
+        queue.playQueue(state,()=>{
+          state.notice = '';
+          play();
+        });
         break;
       case 'space': togglePause(); break;
       case '<': case '>': seek(text === '<' ? -seekStep : seekStep); break;
@@ -379,7 +448,11 @@ function handleKey(text, key) {
         state.update = null;
         break;
       case '[': case ']':
-        if (queue.advance(text === '[' ? 'prev' : 'next')) { state.notice = ''; play(); }
+        if (queue.advance(text === '[' ? 'prev' : 'next')) {
+          state.notice = '';
+          if (queue.source) searchSourceEntry();
+          else play();
+        }
         break;
       default: return;
     }

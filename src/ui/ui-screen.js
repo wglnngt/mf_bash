@@ -98,7 +98,7 @@ function screen(state, columns, rows) {
       notice || playing?.seekNotice || (!query ? '可按歌曲名、歌手或组合关键词搜索' : state.end ? '已加载全部结果' : '页码后 + 表示可继续加载')));
   }
   if (update) add(update.style, '  ' + update.text);
-  add(1, editing ? '  Enter 搜索   Esc 取消' : discovery ? (collection?'↑↓选 ←→页 ↵打开 Esc返回 /搜 q退出':'↑↓选 ←→页 F收藏 Esc返回 /搜 q退出') :
+  add(1, editing ? '  Enter 搜索   Esc 取消' : discovery ? (collection?'↑↓选 ←→页 ↵打开 Esc返回 /搜 q退出':'↑↓选 ←→页 ↵选曲 F收藏 Esc返回') :
     wide ? '  ↑↓ 选歌 ←→ 翻页 Enter 播放 / 搜索 d 发现 r 随机 l 收藏 q 退出' : '↑↓选 ←→页 ↵播 /搜 d发现 r随机 l收藏 q退出');
   add(2, editing ? '  Ctrl+U 清空输入   Ctrl+C 退出' : discovery ? ' t平台 c分类 b榜单 r随机 l收藏 f/F标记' :
     wide ? '  空格 暂停/继续  [ ] 切歌  < > 快退/快进 5秒  m 模式  s 停止  u 更新' : ' 空格暂停 []切歌 <>±5秒 m模式 s停止 u更新');

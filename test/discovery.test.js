@@ -11,6 +11,7 @@ const {request}=require('../src/plugins/net');
 const {discoveryArgs}=require('../src/plugins/discovery');
 const {openLibrary}=require('../src/ui/library');
 const {createDiscovery}=require('../src/ui/discovery-view');
+const {Queue}=require('../src/ui/ui-queue');
 
 const tmp=t=>{
   const dir=fs.mkdtempSync(join(tmpdir(),'mf-discovery-test-'));
@@ -20,39 +21,145 @@ const tmp=t=>{
 const rec=(id,title)=>({id:'netease',item:{id,title}});
 const track=(id,title)=>({id:'netease',song:{id,title}});
 
-test('歌单、榜单和收藏按高亮提交队列，随机首批只提交一次，返回不启动播放',()=>{
+test('歌单、榜单和收藏先按高亮搜索，随机首批只提交一次，返回不启动播放',t=>{
   const queues=[],calls=[];
   const a=track(1,'甲'),b=track(2,'乙'),c=track(3,'丙');
-  const library={
-    read:()=>({favorites:[c,a]}),
-    playQueue(queue){ queues.push(queue); return true; }
-  };
+  const queue=new Queue();
+  const library=openLibrary(tmp(t),{
+    queue,
+    lookup:(id,key)=>[a,b,c].find(x=>x.id===id && String(x.song.id)===key),
+    play(){ queues.push(queue); }
+  });
+  library.toggle(a);
+  library.toggle(c);
   const ui=createDiscovery({source:'netease',library,random:()=>0,draw(){},
-    load(source,op,item,page,done){calls.push(done);}});
+    load(source,op,item,page,done){calls.push({source,op,item,page,done});}});
   const tap=key=>ui.handle(key,2);
-  const reply=(items,end=true)=>calls.at(-1)(null,{items,end});
+  const reply=(items,end=true)=>calls.at(-1).done(null,{items,end});
+  const checkSearch=title=>{
+    const {source,op,item,page}=calls.at(-1);
+    assert.deepEqual({source,op,item,page},{source:'netease',op:'search',item:title,page:1});
+  };
   tap('d'); reply([rec('x','推荐')]); tap('return'); reply([a,b],false);
   assert.equal(queues.length,0);
   tap('down'); tap('return');
+  checkSearch('乙');
+  assert.equal(queues.length,0,'搜索返回前不更换队列');
+  reply([b,a]);
   assert.deepEqual(queues[0].current,b);
   tap('down'); reply([c]);
-  assert.deepEqual(queues[0].items,[a,b]);
+  assert.deepEqual(queues[0].items,[b]);
   tap('b'); reply([rec('y','榜单')]); tap('return'); reply([c,b]);
   tap('enter');
+  checkSearch('丙');
+  reply([c,b]);
   assert.deepEqual(queues[1].current,c);
-  assert.equal(queues[1].advance('failure'),true);
-  assert.deepEqual(queues[1].current,b);
   assert.equal(queues[1].advance('failure'),false);
   tap('l'); tap('down'); tap('return');
+  checkSearch('甲');
+  reply([a,c]);
   assert.deepEqual(queues[2].current,a);
   tap('r'); reply([a,b,c],false);
   assert.deepEqual(queues[3].items,[b,c,a]);
   assert.equal(queues[3].index,0);
+  assert.equal(queues[3].advance('failure'),true);
+  assert.deepEqual(queues[3].current,c);
+  assert.equal(queues[3].advance('failure'),true);
+  assert.deepEqual(queues[3].current,a);
+  assert.equal(queues[3].advance('failure'),false);
   tap('right'); tap('down'); reply([a]);
   tap('r'); const cancelled=calls.at(-1);
-  tap('l'); cancelled(null,{items:[c],end:true});
+  tap('l'); cancelled.done(null,{items:[c],end:true});
   tap('escape'); reply([a,b]);
   assert.equal(queues.length,4);
+});
+
+test('playQueue 只使用库内匹配项，跳过缺失项，未匹配时保留原播放',t=>{
+  const queue=new Queue(), started=[];
+  const a=track(1,'甲'), b=track(2,'乙'), c=track(3,'丙');
+  const library=openLibrary(tmp(t),{
+    queue,lookup:(id,key)=>[a,c].find(x=>x.id===id && String(x.song.id)===key),
+    play(){ started.push(queue.current); }
+  });
+  queue.select([b],0);
+  const candidate={items:[{...a,id:'kuwo'},b],selected:0};
+  assert.equal(library.playQueue(candidate),false);
+  assert.equal(queue.current,b);
+  candidate.items=[a,b];
+  candidate.selected=1;
+  assert.equal(library.playQueue(candidate),false);
+  assert.deepEqual(started,[]);
+  candidate.items=[a,b,track('3','平台副本')];
+  assert.equal(library.playQueue(candidate),true);
+  assert.deepEqual(queue.items,[a,c]);
+  assert.equal(queue.current,c);
+  assert.equal(candidate.items[candidate.selected],b);
+  queue.changeMode(); queue.changeMode(); queue.changeMode();
+  candidate.items=[a,b];
+  assert.equal(library.playQueue(candidate),true);
+  assert.equal(queue.mode,3);
+  assert.deepEqual(started,[c,a]);
+});
+
+test('搜索结果按歌名、演唱者、专辑优先级选择，并跳过无效项直到可播放',t=>{
+  const requested={id:'kuwo',song:{id:2,title:'独上西楼',artist:'邓丽君',album:'邓丽君 4 in 1 珍藏集'}};
+  const exact={...requested,song:{...requested.song,id:3}};
+  const second={...requested,song:{...requested.song,id:4}};
+  const albumOnly={...requested,song:{...requested.song,id:5,album:'别的专辑'}};
+  const artistOnly={...requested,song:{...requested.song,id:6,artist:'蔡琴',album:'别的专辑'}};
+  const invalid={...exact,song:{...exact.song,id:{}}};
+  const queue=new Queue(), calls=[], started=[];
+  let allowed=null;
+  const songs={3:exact,4:second,5:albumOnly,6:artistOnly};
+  const library=openLibrary(tmp(t),{
+    queue,
+    lookup(id,key) { return id==='kuwo' && (!allowed || allowed.has(key)) ? songs[key] : null; },
+    play(){ started.push(queue.current); }
+  });
+  const ui=createDiscovery({source:'kuwo',library,draw(){},
+    load(source,op,item,page,done){ calls.push({source,op,item,page,done}); }});
+  const tap=key=>ui.handle(key,2);
+  const reply=items=>calls.at(-1).done(null,{items,end:true});
+  tap('d'); reply([{id:'kuwo',item:{id:'a',title:'(经典)华语黄金年代的流光溢彩'}}]);
+  tap('return'); reply([requested]);
+  tap('return');
+  const search=calls.at(-1);
+  assert.deepEqual([search.source,search.op,search.item,search.page],['kuwo','search','独上西楼',1]);
+
+  reply([artistOnly,albumOnly,exact]);
+  assert.deepEqual(queue.items,[exact],'歌名、演唱者、专辑全符合优先，与插件顺序无关');
+  assert.deepEqual(started,[exact]);
+  tap('return'); reply([artistOnly,albumOnly]);
+  assert.deepEqual(queue.items,[albumOnly],'无全符合时退到歌名、演唱者都符合');
+  tap('return'); reply([artistOnly]);
+  assert.deepEqual(queue.items,[artistOnly],'再无时才只对比歌名');
+
+  tap('return'); reply([invalid,exact]);
+  assert.equal(ui.view.notice,'');
+  assert.deepEqual(queue.items,[exact],'第一项无效时继续比对后续匹配项');
+  assert.deepEqual(started.at(-1),exact);
+
+  allowed=new Set(['4']);
+  tap('return'); reply([exact,second]);
+  assert.deepEqual(queue.items,[second],'前一项无法从库中播放时继续');
+  assert.equal(started.at(-1),second);
+
+  allowed=new Set();
+  tap('return'); reply([exact]);
+  assert.match(ui.view.notice,/库内没有对应音频/);
+  assert.deepEqual(queue.items,[second]);
+  tap('return'); reply([invalid]);
+  assert.match(ui.view.notice,/搜索结果均无效/);
+  tap('return'); reply([]);
+  assert.match(ui.view.notice,/同平台搜索没有返回歌曲/);
+
+  tap('return');
+  const cancelled=calls.at(-1);
+  tap('escape');
+  assert.equal(ui.view.kind,'recommend');
+  allowed=null;
+  reply([exact]);
+  assert.equal(started.at(-1),second);
 });
 
 test('真实插件 worker 优先新版，兼容旧版分类和详情，不在接口失败后改用旧版',async t=>{
