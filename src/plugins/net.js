@@ -118,6 +118,10 @@ async function requestURL(id, c, purpose, hops, options = {}) {
   }
   if (status<200 || status>=300) { res.destroy();throw Error('HTTP '+status); }
   if (audio) return {stream:res, hostname:url.hostname, url:url.href};
+  if (purpose==='discovery' && !/^(?:text\/|application\/(?:[\w.+-]*\+)?(?:json|xml|javascript)(?:\s*;|$))/i.test(res.headers['content-type']||'')) {
+    res.destroy();
+    throw Error('发现仅允许元数据响应');
+  }
   // 取链请求有时直接跳到音频。只交回已验证的地址，播放阶段重新校验并流式读取。
   const mediaHost=(id==='migu' && url.hostname==='freetyst.nf.migu.cn') ||
     (id==='netease' && url.hostname.endsWith('.music.126.net'));

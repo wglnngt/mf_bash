@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const {join} = require('node:path');
 const {getQuickJS} = require('quickjs-emscripten');
 const {failure}=require('./errors');
+const {methods,normalizeDiscovery}=require('./discovery');
 const {installedSnapshot, pluginDirectory, pluginIds}=require('./plugin-store');
 const id = process.argv[2];
 if (!pluginIds.includes(id)) process.exit(2);
@@ -35,6 +36,12 @@ async function run() {
       }
       return {version};
     }
+    const discover=methods.has(args.fn);
+    const op=args.fn;
+    if (discover) {
+      args.fn=evaluate(JSON.stringify(methods.get(op))+'.find(n=>typeof module.exports[n]==="function")');
+      if (!args.fn) throw Error('此插件未提供该发现接口');
+    }
     evaluate('start(JSON.parse('+JSON.stringify(JSON.stringify(args))+'));void 0');
     const errors=[];
     const resolving=args.fn==='getMediaSource';
@@ -42,8 +49,18 @@ async function run() {
       rt.executePendingJobs().unwrap();
       const state=JSON.parse(evaluate('JSON.stringify({result,p:pending.shift()})'));
       if(state.result){
-        if(state.result.error)throw failure(errors,state.result.error);
+        if(state.result.error){
+          if (discover && !errors.length) throw Error('插件发现接口异常');
+          throw failure(errors,state.result.error);
+        }
         const v=state.result.value;
+        if (discover) {
+          let normalized;
+          try { normalized=normalizeDiscovery(op,id,v); }
+          catch(e) { if (errors.length) throw failure(errors); throw e; }
+          if (!normalized.items.length && errors.length) throw failure(errors);
+          return normalized;
+        }
         const usable = args.fn === 'search' ? v?.data?.length :
           args.fn === 'getLyric' ? typeof v?.rawLrc === 'string' && v.rawLrc.trim() : v?.url;
         if (!usable && errors.length) throw failure(errors);
@@ -58,7 +75,7 @@ async function run() {
       }
       let answer;
       try {
-        const response=await require('./net').request(id,p,resolving?'resolve':'api');
+        const response=await require('./net').request(id,p,discover?'discovery':resolving?'resolve':'api');
         if (response.mediaURL) return {url:response.mediaURL};
         answer=[p.key,response];
       } catch(e) {

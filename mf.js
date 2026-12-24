@@ -3,6 +3,7 @@ const {playMedia}=require('./src/plugins/audio');
 const fs=require('node:fs');
 const {join}=require('node:path');
 const {pluginIds:ids,installedSnapshot,pluginDirectory,callPlugin}=require('./src/plugins/plugin-store');
+const {discoveryArgs}=require('./src/plugins/discovery');
 const clean=v=>String(v??'').replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,' ').slice(0,160);
 async function main(){
   const [action,source='all',key,page]=process.argv.slice(2);
@@ -11,6 +12,12 @@ async function main(){
   const call = (id, fn, args) => callPlugin(directory, id, fn, args);
   const selected=source==='all'?ids:[source];
   if(!selected.every(i=>ids.includes(i)))throw Error('未知平台');
+  if(action==='discover'){
+    if(source==='all')throw Error('发现需要指定平台');
+    const item=page===undefined?undefined:JSON.parse(fs.readFileSync(0,'utf8'));
+    console.log(JSON.stringify(await call(source,key,discoveryArgs(key,item,Number(page)))));
+    return;
+  }
   if(action==='search'||action==='info'){
     const {plugins} = JSON.parse(fs.readFileSync(join(directory, 'main.json'), 'utf8'));
     const names = Object.fromEntries(ids.map(id => [id,plugins.find(x=>x.url.endsWith('/'+id+'-source.plugin.js')).name]));
