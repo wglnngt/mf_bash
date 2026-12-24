@@ -19,7 +19,7 @@ const code=String.raw`
   process.stdin.setRawMode=()=>{};
   const track={id:'netease',song:{id:1,title:'甲',duration:30}};
   const next={id:'netease',song:{id:2,title:'乙',duration:30}};
-  const events=[];
+  const events=[],searches=[];
   const producers=[],players=[];
   const {existsSync}=require('node:fs');
   const fs=require('node:fs');
@@ -68,12 +68,23 @@ const code=String.raw`
     else if(args[1]==='discover') queueMicrotask(()=>{
       assert.equal(args[2],'netease');
       const rec=(id,title)=>({id:'netease',item:{id,title}});
-      const items=args[3]==='recommend'?[rec('a','推荐甲'),rec('b','推荐乙')]:args[3]==='playlist'?[next]:[];
+      const playlist=process.env.MF_UI_TEST_CASE?.startsWith('discovery-next')?
+        [{id:'netease',song:{id:11,title:'北',duration:30}},
+         {id:'netease',song:{id:12,title:'南',duration:30}},
+         {id:'netease',song:{id:13,title:'东',duration:30}}]:
+        [{...next,song:{...next.song,artist:'原列表歌手'}}];
+      const items=args[3]==='recommend'?[rec('a','推荐甲'),rec('b','推荐乙')]:args[3]==='playlist'?playlist:[];
       proc.stdout.end(JSON.stringify({items,end:true}));
       proc.close();
     });
     else if(args[1]==='search') queueMicrotask(()=>{
-      proc.stdout.end(JSON.stringify({items:[track,next],end:true}));
+      searches.push(args.slice(2));
+      const items=args[3]==='乙'?[{id:'netease',song:{id:3,title:'乙'}},
+        {id:'kuwo',song:{id:2,title:'乙'}},{id:'netease',song:{id:'2',title:'乙',artist:'匹配歌手'}}]:
+        args[3]==='北'?[{id:'netease',song:{id:21,title:'北'}}]:
+        args[3]==='南'?[{id:'netease',song:{id:22,title:'南'}}]:
+        args[3]==='东'?[{id:'netease',song:{id:23,title:'东'}}]:[track,next];
+      proc.stdout.end(JSON.stringify({items,end:true}));
       proc.close();
     });
     else throw Error('unexpected process');
@@ -99,8 +110,16 @@ const code=String.raw`
       assert.match(frame(),/推荐甲/);
       await step('r');
       assert.match(frame(),/随便听听/);
+      assert.match(frame(),/缓冲中/);
+      assert.equal(producers.length,2);
+      assert.equal(players.length,2);
       await step('return');
-      assert.match(frame(),/未接入获授权的音乐库/);
+      assert.deepEqual(searches,[['netease','固定查询','1'],['netease','乙','1']]);
+      assert.match(frame(),/随便听听/);
+      assert.doesNotMatch(frame(),/同平台搜索|匹配歌手/);
+      assert.match(frame(),/1 项/);
+      assert.equal(producers.length,3);
+      assert.equal(players.length,3);
       await step('f','f');
       assert.match(frame(),/加入「我喜欢」/);
       await step('f','F');
@@ -109,9 +128,8 @@ const code=String.raw`
       assert.equal(JSON.parse(readFileSync(process.env.XDG_DATA_HOME+'/mf_bash/library.json','utf8')).favorites.length,2);
       await step('f','F');
       assert.match(frame(),/已取消收藏/);
-      assert.match(frame(),/02/);
-      assert.equal(producers.length,1);
-      assert.deepEqual(events,[],'浏览、随机和收藏不能终止播放器');
+      assert.equal(producers.length,3);
+      assert.equal(events.length,4,'换曲只停止上一首的播放进程');
       await step('escape');
       assert.match(frame(),/随便听听/);
       await step('escape');
@@ -131,7 +149,46 @@ const code=String.raw`
       process.stdin.emit('keypress',text,key);
       assert.match(frame(),/固定查询/);
       assert.match(frame(),/^3  2 +乙/m);
-      assert.deepEqual(events,[]);
+      assert.equal(events.length,4);
+      return;
+    }
+    if (process.env.MF_UI_TEST_CASE?.startsWith('discovery-next')) {
+      await new Promise(resolve=>setImmediate(resolve));
+      const step=async (key,text=key)=>{
+        tap(key,text);
+        await new Promise(resolve=>setImmediate(resolve));
+      };
+      const finish=async i=>{
+        clock(players[i],'1.0');
+        producers[i].stdout.end('完整音频');
+        await onceEnd(players[i].stdin);
+        players[i].close();
+        producers[i].close(0);
+        await new Promise(resolve=>setImmediate(resolve));
+      };
+      await step('d');
+      await step('return');
+      assert.match(frame(),/3 项/);
+      await step('return');
+      assert.deepEqual(searches.at(-1),['netease','北','1']);
+      assert.equal(producers.length,2);
+      if (process.env.MF_UI_TEST_CASE==='discovery-next-random') {
+        await step('m');
+        await finish(1);
+        assert.equal(producers.length,3);
+        assert.ok(['南','东'].includes(searches.at(-1)[1]),'随机模式续查来源清单的其它歌曲');
+        return;
+      }
+      await finish(1);
+      assert.deepEqual(searches.at(-1),['netease','南','1'],'播放完续查来源清单下一首');
+      assert.equal(producers.length,3);
+      assert.equal(players.length,3);
+      await finish(2);
+      assert.deepEqual(searches.at(-1),['netease','东','1']);
+      assert.equal(producers.length,4);
+      await finish(3);
+      assert.equal(producers.length,4,'顺序播放到来源清单末尾停止');
+      assert.equal(searches.length,4);
       return;
     }
     if (process.env.MF_UI_TEST_CASE==='seek') {
@@ -223,11 +280,12 @@ test('UI 只暂停播放器，等两端结束后区分正常推进与续传失�
   }
 });
 
-test('UI 保留定位行为；浏览推荐和收藏不打断当前播放',async()=>{
+test('UI 保留定位行为；发现选曲接入播放器，播放完按播放模式续查来源清单',async()=>{
   const dir=mkdtempSync(join(tmpdir(),'mf-ui-test-'));
   try {
     for (const player of ['ffplay','mpv']) {
-      const modes=player==='mpv'?['seek','end','end-error','discovery']:['seek','end','discovery'];
+      const modes=player==='mpv'?['seek','end','end-error','discovery','discovery-next','discovery-next-random']:
+        ['seek','end','discovery','discovery-next','discovery-next-random'];
       for (const mode of modes) {
         const proc=spawn(process.execPath,['-e',code],{
           cwd:join(__dirname,'..'),env:{...process.env,MF_UI_TEST_PLAYER:player,MF_UI_TEST_CASE:mode,MF_UI_TEST_BUFFER:join(dir,'audio'),XDG_DATA_HOME:join(dir,player+'-'+mode)},

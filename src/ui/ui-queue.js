@@ -14,6 +14,14 @@ class Queue {
     this.failed = new Set();
     this.remaining = [];
     this.history = [];
+    this.source = null;
+  }
+
+  playQueue({items,selected},play) {
+    if (!items[selected]) return false;
+    this.select(items,selected);
+    play();
+    return true;
   }
 
   changeMode() {

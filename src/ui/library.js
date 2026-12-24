@@ -27,7 +27,7 @@ function favorite(entry) {
   return output;
 }
 
-function openLibrary(dir=join(isAbsolute(process.env.XDG_DATA_HOME||'')?process.env.XDG_DATA_HOME:join(homedir(),'.local','share'),'mf_bash')) {
+function openLibrary(dir=join(isAbsolute(process.env.XDG_DATA_HOME||'')?process.env.XDG_DATA_HOME:join(homedir(),'.local','share'),'mf_bash'), playback) {
   const file=join(dir,'library.json');
   function read() {
     let raw;
@@ -72,7 +72,23 @@ function openLibrary(dir=join(isAbsolute(process.env.XDG_DATA_HOME||'')?process.
     write(data);
     return {added,favorites:data.favorites};
   }
-  return {read,setPlatform,toggle};
+  function playQueue({items:results,selected}) {
+    if (!playback || !results[selected]) return false;
+    const items=[];
+    let start=-1;
+    for (const [i,{id,song}] of results.entries()) {
+      // 只从授权库取播放对象，不把列表中的地址或插件参数交给播放器。
+      const track=playback.lookup(id,String(song.id),song);
+      if (!track) continue;
+      if (i>=selected && start<0) start=items.length;
+      items.push(track);
+    }
+    if (!items.length) return false;
+    // 顺序模式到末尾即停，其他模式允许绕回前面的可用曲目。
+    if (start<0 && playback.queue.mode===0) return false;
+    return playback.queue.playQueue({items,selected:Math.max(0,start)},()=>playback.play());
+  }
+  return {read,setPlatform,toggle,playQueue,connected:Boolean(playback)};
 }
 
 module.exports={openLibrary};
