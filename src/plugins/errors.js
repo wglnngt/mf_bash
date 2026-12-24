@@ -14,6 +14,7 @@ function describe(error) {
   }
   if (/未授权使用插件令牌/.test(msg)) return '未授权使用插件令牌';
   if (/响应过大/.test(msg)) return '接口响应过大';
+  if (msg==='发现仅允许元数据响应') return msg;
   if (/^HTTP \d{3}$/.test(msg)) return '接口异常 '+msg;
   if (/^E[A-Z_]+$/.test(error.code||'')) return '网络异常 '+error.code;
   if (/certificate|TLS|SSL/i.test(msg)) return 'TLS 证书或连接异常';

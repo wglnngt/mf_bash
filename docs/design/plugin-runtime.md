@@ -27,3 +27,6 @@ Node.js 按 MusicFree 的 search 和 getMediaSource 接口加载本地插件。�
 - `src/plugins/audio.js` 的 `prefetchBytes` 默认为 8 MiB，是单首的内存预读高水位，不含已有流与播放器的缓冲；缓冲满时等播放器消耗。`maxResumes` 默认为每首 2 次，根据原故障音源的长度和断流间隔留出余量，避免无限等待。只续传能够核实范围和强 `ETag` 的未完成响应，不放宽地址策略，不写缓存文件。两项为源码常量，修改后重启播放器生效。
 - `src/plugins/update-plugins.js` 的 `downloadTimeout` 为 20 秒、`manifestLimit` 为 128 KiB、`pluginLimit` 为 2 MiB。上限按初始清单和脚本大小留有余量，修改后在下次更新时生效。下载或校验失败会中止切换。如果切换阶段遭强制终止并留下 `plugins/.update-lock/`，确认其他更新和回退操作均已停止后，可以移走锁目录再重试。
 - `mf.sh` 的 `size` 控制每屏条数。`mf.js` 向 B 站请求 96k，其他平台请求 128k，实际音质和可播放时长由平台决定。
+
+## 发现接口
+`mf.js discover` 由同一插件宿主调用分类、推荐列表、歌单详情、榜单列表和榜单详情。新版歌单接口优先；只有新版未导出时才选旧名。请求继续受原平台域名校验和接口限额约束；发现路径只接受文本、JSON、XML 或 JavaScript 类型的元数据响应，拒绝读取音频响应体。接口未提供、请求失败、格式不兼容与合法空列表分别处理。

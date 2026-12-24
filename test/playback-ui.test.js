@@ -5,7 +5,7 @@ const assert=require('node:assert/strict');
 const {spawn}=require('node:child_process');
 const {once}=require('node:events');
 const {join}=require('node:path');
-const {mkdtempSync,rmdirSync}=require('node:fs');
+const {mkdtempSync,rmdirSync,rmSync}=require('node:fs');
 const {tmpdir}=require('node:os');
 const {inspect}=require('node:util');
 
@@ -14,6 +14,7 @@ const code=String.raw`
   const {Writable,PassThrough}=require('node:stream');
   const {EventEmitter}=require('node:events');
   const readline=require('node:readline');
+  const parseKeys=readline.emitKeypressEvents;
   readline.emitKeypressEvents=()=>{};
   process.stdin.setRawMode=()=>{};
   const track={id:'netease',song:{id:1,title:'甲',duration:30}};
@@ -22,6 +23,7 @@ const code=String.raw`
   const producers=[],players=[];
   const {existsSync}=require('node:fs');
   const fs=require('node:fs');
+  const {readFileSync}=require('node:fs');
   const mpv=process.env.MF_UI_TEST_PLAYER==='mpv';
   // 两个播放器都可用时必须优先选 mpv；无 mpv 时保留 ffplay。
   process.env.PATH='/fixture-bin';
@@ -63,6 +65,13 @@ const code=String.raw`
       proc.stdout.end(JSON.stringify({rawLrc:'[00:02]之前\n[00:07]之后'}));
       proc.close();
     });
+    else if(args[1]==='discover') queueMicrotask(()=>{
+      assert.equal(args[2],'netease');
+      const rec=(id,title)=>({id:'netease',item:{id,title}});
+      const items=args[3]==='recommend'?[rec('a','推荐甲'),rec('b','推荐乙')]:args[3]==='playlist'?[next]:[];
+      proc.stdout.end(JSON.stringify({items,end:true}));
+      proc.close();
+    });
     else if(args[1]==='search') queueMicrotask(()=>{
       proc.stdout.end(JSON.stringify({items:[track,next],end:true}));
       proc.close();
@@ -80,6 +89,51 @@ const code=String.raw`
     const [player]=players;
     assert.equal(producers.length,1);
     clock(player,mpv?'2':'2.0');
+    if (process.env.MF_UI_TEST_CASE==='discovery') {
+      await new Promise(resolve=>setImmediate(resolve));
+      const step=async (key,text=key)=>{
+        tap(key,text);
+        await new Promise(resolve=>setImmediate(resolve));
+      };
+      await step('d');
+      assert.match(frame(),/推荐甲/);
+      await step('r');
+      assert.match(frame(),/随便听听/);
+      await step('return');
+      assert.match(frame(),/未接入获授权的音乐库/);
+      await step('f','f');
+      assert.match(frame(),/加入「我喜欢」/);
+      await step('f','F');
+      await step('l');
+      assert.match(frame(),/我喜欢/);
+      assert.equal(JSON.parse(readFileSync(process.env.XDG_DATA_HOME+'/mf_bash/library.json','utf8')).favorites.length,2);
+      await step('f','F');
+      assert.match(frame(),/已取消收藏/);
+      assert.match(frame(),/02/);
+      assert.equal(producers.length,1);
+      assert.deepEqual(events,[],'浏览、随机和收藏不能终止播放器');
+      await step('escape');
+      assert.match(frame(),/随便听听/);
+      await step('escape');
+      assert.match(frame(),/推荐歌单/);
+      await step('escape');
+      assert.match(frame(),/固定查询/);
+      await step('down');
+      await step('f','F');
+      await step('l');
+      assert.match(frame(),/我喜欢/);
+      const keys=new PassThrough();
+      parseKeys(keys);
+      const escaped=require('node:events').once(keys,'keypress');
+      keys.write('\x1b');
+      const [text,key]=await escaped;
+      assert.equal(key.name,'escape');
+      process.stdin.emit('keypress',text,key);
+      assert.match(frame(),/固定查询/);
+      assert.match(frame(),/^3  2 +乙/m);
+      assert.deepEqual(events,[]);
+      return;
+    }
     if (process.env.MF_UI_TEST_CASE==='seek') {
       producer.emit('message',{lyricsMatch:true});
       producer.stdout.write('音频开头');
@@ -169,18 +223,21 @@ test('UI 只暂停播放器，等两端结束后区分正常推进与续传失�
   }
 });
 
-test('键入 < 和 > 在同一音源定位，保留暂停和歌词，不留下具名缓存',async()=>{
+test('UI 保留定位行为；浏览推荐和收藏不打断当前播放',async()=>{
   const dir=mkdtempSync(join(tmpdir(),'mf-ui-test-'));
   try {
-    for (const player of ['ffplay','mpv']) for (const mode of player==='mpv'?['seek','end','end-error']:['seek','end']) {
-      const proc=spawn(process.execPath,['-e',code],{
-        cwd:join(__dirname,'..'),env:{...process.env,MF_UI_TEST_PLAYER:player,MF_UI_TEST_CASE:mode,MF_UI_TEST_BUFFER:join(dir,'audio')},
-        stdio:['pipe','ignore','pipe'],timeout:5000
-      });
-      let stderr='';
-      proc.stderr.setEncoding('utf8').on('data',chunk=>stderr+=chunk);
-      const [status,signal]=await once(proc,'close');
-      assert.equal(status,0,player+'/'+mode+': '+(stderr||inspect(signal)));
+    for (const player of ['ffplay','mpv']) {
+      const modes=player==='mpv'?['seek','end','end-error','discovery']:['seek','end','discovery'];
+      for (const mode of modes) {
+        const proc=spawn(process.execPath,['-e',code],{
+          cwd:join(__dirname,'..'),env:{...process.env,MF_UI_TEST_PLAYER:player,MF_UI_TEST_CASE:mode,MF_UI_TEST_BUFFER:join(dir,'audio'),XDG_DATA_HOME:join(dir,player+'-'+mode)},
+          stdio:['pipe','ignore','pipe'],timeout:5000
+        });
+        let stderr='';
+        proc.stderr.setEncoding('utf8').on('data',chunk=>stderr+=chunk);
+        const [status,signal]=await once(proc,'close');
+        assert.equal(status,0,player+'/'+mode+': '+(stderr||inspect(signal)));
+      }
     }
-  } finally {rmdirSync(dir);}
+  } finally { rmSync(dir,{recursive:true,force:true}); }
 });

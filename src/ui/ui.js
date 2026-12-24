@@ -8,6 +8,8 @@ const {Queue} = require('./ui-queue');
 const {screen, clean, pageSize} = require('./ui-screen');
 const {parseLrc, lineAt} = require('./lyric');
 const {openAudioBuffer} = require('./audio-buffer');
+const {openLibrary} = require('./library');
+const {createDiscovery} = require('./discovery-view');
 const playerEntry = join(__dirname, '..', '..', 'mf.js');
 const updateEntry = join(__dirname, '..', 'plugins', 'update-plugins.js');
 
@@ -31,15 +33,16 @@ try { if (bufferPath) audioBuffer = openAudioBuffer(bufferPath); }
 catch {} // 缓冲不可用不阻止原有管道播放。
 const queue = new Queue();
 const state = {
-  queue, source, query:'', input:'', editing:!initial, loading:null,
+  queue, source, query:'', input:'', editing:false, loading:null,
   selected:0, items:[], size:1, batch:0, end:true,
   playing:null, status:'待播放', seconds:0, notice:'', update:null
 };
+const discovery = createDiscovery({source,library:openLibrary(),load:loadDiscovery,draw});
 
 function draw() {
   const {columns=80, rows=24} = process.stderr;
   state.size = pageSize(rows, Boolean(state.playing));
-  process.stdout.write(screen(state, columns, rows));
+  process.stdout.write(screen({...state,discovery:discovery.view}, columns, rows));
 }
 
 // 独立进程组覆盖 mf.js 启动的插件进程。只对本程序仍持有的组发信号。
@@ -47,6 +50,26 @@ function signal(child, name) {
   if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
   try { process.kill(-child.pid, name); }
   catch (e) { if (e.code !== 'ESRCH') throw e; }
+}
+
+function loadDiscovery(platform, op, item, page, done) {
+  const args=[playerEntry,'discover',platform,op];
+  if (item) args.push(String(page));
+  const child=spawn(process.execPath,args,{detached:true,stdio:['pipe','pipe','pipe']});
+  let data='', errors='';
+  child.stdout.setEncoding('utf8').on('data',chunk=>{data+=chunk;});
+  child.stderr.setEncoding('utf8').on('data',chunk=>{errors+=chunk;});
+  child.on('error',()=>{errors='无法启动插件进程';});
+  child.stdin.on('error',()=>{});
+  child.on('close',code=>{
+    if (code!==0) return done(clean(errors.trim()).slice(0,100)||'发现请求失败');
+    let result;
+    try { result=JSON.parse(data); } catch {}
+    if (!Array.isArray(result?.items)) return done('发现结果格式不兼容');
+    done(null,result);
+  });
+  child.stdin.end(item?JSON.stringify(item):undefined);
+  return ()=>signal(child,'SIGKILL');
 }
 
 function startSearch(query, page = 1) {
@@ -342,9 +365,24 @@ function handleKey(text, key) {
         else if (text && !key.ctrl && !key.meta && !text.includes('\x1b')) state.input += clean(text);
     }
   } else {
-    switch (key.name || text) {
+    const pressed=key.name || text;
+    if (!key.ctrl && !key.meta && (text==='f' || text==='F')) {
+      const view=discovery.view;
+      const entry=text==='f'?(state.playing && queue.current):view?view.items[view.selected]:state.items[state.selected];
+      const result=discovery.toggle(entry);
+      if (view) discovery.feedback(result);
+      else state.notice=result;
+      draw();
+      return;
+    }
+    // readline 也会给单独的 Esc 标记 meta，仍须交给当前页面处理。
+    if (!key.ctrl && (!key.meta || key.sequence==='\x1b') && discovery.handle(pressed,state.size)) {
+      draw();
+      return;
+    }
+    switch (pressed) {
       case 'q': return process.exit(0);
-      case '/': state.editing = true; state.input = ''; break;
+      case '/': discovery.close(); state.editing = true; state.input = ''; break;
       case 'up': case 'k': move(-1); break;
       case 'down': case 'j': move(1); break;
       case 'left': case 'p': move(-state.size); break;
@@ -378,6 +416,7 @@ function handleKey(text, key) {
 
 process.on('exit', () => {
   stop();
+  discovery.close();
   audioBuffer?.close();
   signal(state.loading?.child, 'SIGKILL');
   if (process.stdin.isTTY) process.stdin.setRawMode(false);
